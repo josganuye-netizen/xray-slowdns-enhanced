@@ -1,0 +1,20 @@
+name: Build Xray SlowDNS Enhanced Bundle
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          mkdir -p dist
+          curl -fsSL "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip" -o dist/Xray-linux-64.zip
+          cp proxy.py panel.py install.sh dist/
+          VER=$(curl -s https://api.github.com/repos/XTLS/Xray-core/releases/latest | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "VER=$VER" >> $GITHUB_ENV
+          tar -czvf xray-slowdns-enhanced-${VER}.tar.gz -C dist .
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.VER }}-enhanced
+          files: xray-slowdns-enhanced-*.tar.gz
