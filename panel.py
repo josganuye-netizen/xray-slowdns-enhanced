@@ -34,7 +34,7 @@ def sync_xray_config(st):
             {"tag": "vless-ws", "listen": "127.0.0.1", "port": 10001, "protocol": "vless", "settings": {"clients": v_clients, "decryption": "none"}, "streamSettings": {"network": "ws", "wsSettings": {"path": "/vless"}}},
             {"tag": "vmess-ws", "listen": "127.0.0.1", "port": 10002, "protocol": "vmess", "settings": {"clients": v_clients}, "streamSettings": {"network": "ws", "wsSettings": {"path": "/vmess"}}},
             {"tag": "trojan-ws", "listen": "127.0.0.1", "port": 10003, "protocol": "trojan", "settings": {"clients": t_clients}, "streamSettings": {"network": "ws", "wsSettings": {"path": "/trojan"}}},
-            {"tag": "slowdns-main", "listen": "0.0.0.0", "port": int(st.get("slowdns_port", 5300)), "protocol": dns_proto, "settings": dns_settings, "streamSettings": {"network": "dnstt", "dnsttSettings": {"domain": st.get("ns_domain", ""), "privateKey": st.get("priv_key", "")}}}
+            {"tag": "slowdns-main", "listen": "127.0.0.1", "port": 10004, "protocol": dns_proto, "settings": dns_settings, "streamSettings": {"network": "tcp"}}
         ],
         "outbounds": [{"protocol": "freedom", "tag": "direct"}]
     }
