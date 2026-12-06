@@ -16,6 +16,36 @@ def gen_keys():
     except Exception: pass
     return "", ""
 
+def sys_stats():
+    cpu_p = 0.0
+    try:
+        def rd():
+            v = [int(x) for x in open("/proc/stat").readline().split()[1:8]]
+            return sum(v), v[3] + v[4]
+        t1, i1 = rd(); time.sleep(0.15); t2, i2 = rd()
+        if t2 > t1: cpu_p = round(100.0 * (1.0 - (i2 - i1) / (t2 - t1)), 1)
+    except Exception: pass
+    ru, rt, rp = 0, 0, 0.0
+    try:
+        m = {l.split(":")[0]: int(l.split()[1]) for l in open("/proc/meminfo") if len(l.split()) >= 2}
+        rt = max(1, m.get("MemTotal", 1) // 1024)
+        ru = max(0, (m.get("MemTotal", 0) - m.get("MemAvailable", m.get("MemFree", 0))) // 1024)
+        rp = round(100.0 * ru / rt, 1)
+    except Exception: pass
+    du, dt, dp = 0.0, 0.0, 0.0
+    try:
+        s = os.statvfs("/")
+        dt = round((s.f_blocks * s.f_frsize) / 1073741824, 1)
+        du = round(((s.f_blocks - s.f_bfree) * s.f_frsize) / 1073741824, 1)
+        if dt > 0: dp = round(100.0 * du / dt, 1)
+    except Exception: pass
+    up = "0h 0j 0m"
+    try:
+        sec = int(float(open("/proc/uptime").read().split()[0]))
+        d, r = divmod(sec, 86400); h, r = divmod(r, 3600); mn, _ = divmod(r, 60)
+        up = f"{d}h {h}j {mn}m"
+    except Exception: pass
+    return cpu_p, f"{ru}/{rt} MB", rp, f"{du}/{dt} GB", dp, up
 def load_state():
     st = {"admin_pass": os.environ.get("PANEL_PASS", "admin123"), "xray_domain": "vital.joss.cc.cd", "bug_host": "ava.game.naver.com", "ns_domain": "", "priv_key": "", "pub_key": "", "users": []}
     if os.path.exists(DB_FILE):
@@ -27,6 +57,7 @@ def load_state():
             st["priv_key"], st["pub_key"] = pk, pb
             json.dump(st, open(DB_FILE, "w"), indent=2)
     return st
+
 def port_up(p):
     try:
         with socket.create_connection(("127.0.0.1", p), timeout=0.3): return True
@@ -74,10 +105,14 @@ APP_UI = """<!DOCTYPE html><html><head><meta name="viewport" content="width=devi
 .menu{display:none;position:absolute;right:14px;top:50px;background:#1e293b;border:1px solid #475569;border-radius:10px;min-width:175px;z-index:30;overflow:hidden}
 .menu a{display:block;padding:12px 15px;color:#f8fafc;text-decoration:none;font-size:14px;border-bottom:1px solid #334155}
 .menu a:last-child{border:none;color:#f87171}.wrap{max-width:500px;margin:14px auto;padding:0 14px}
-.stat{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap}
-.pill{flex:1;min-width:95px;background:#1e293b;border:1px solid #334155;border-radius:10px;padding:9px 11px;font-size:12px;display:flex;align-items:center;justify-content:space-between}
+.stat{display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap}
+.pill{flex:1;min-width:95px;background:#1e293b;border:1px solid #334155;border-radius:10px;padding:8px 11px;font-size:12px;display:flex;align-items:center;justify-content:space-between}
 .dot{width:9px;height:9px;border-radius:50%;display:inline-block}
 .on{background:#22c55e;box-shadow:0 0 8px #22c55e}.off{background:#ef4444;box-shadow:0 0 8px #ef4444}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-bottom:14px}
+.mbox{background:#1e293b;border:1px solid #334155;border-radius:11px;padding:11px 12px}
+.mlbl{font-size:11px;color:#94a3b8;margin-bottom:3px}.mval{font-size:16px;font-weight:bold;color:#f8fafc;margin-bottom:6px}
+.bar{height:5px;background:#0f172a;border-radius:4px;overflow:hidden}.fill{height:100%;background:#38bdf8;border-radius:4px}
 .card{background:#1e293b;padding:15px;border-radius:12px;margin-bottom:15px;border:1px solid #334155}
 h3{margin:0 0 12px;font-size:15px;color:#38bdf8}label{font-size:12px;color:#94a3b8;display:block;margin-bottom:4px}
 input,select{width:100%;padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;box-sizing:border-box;margin-bottom:10px;font-size:14px}
@@ -91,8 +126,14 @@ input,select{width:100%;padding:10px;border-radius:8px;border:1px solid #334155;
 <div class="wrap">
 <div class="stat">
   <div class="pill"><span>Xray Core</span><span class="dot __SX__"></span></div>
-  <div class="pill"><span>Proxy 8080</span><span class="dot __SP__"></span></div>
+  <div class="pill"><span>Proxy __PORT__</span><span class="dot __SP__"></span></div>
   <div class="pill"><span>SlowDNS</span><span class="dot __SD__"></span></div>
+</div>
+<div class="grid">
+  <div class="mbox"><div class="mlbl">CPU</div><div class="mval">__CP__%</div><div class="bar"><div class="fill" style="width:__CP__%"></div></div></div>
+  <div class="mbox"><div class="mlbl">RAM (__RT__)</div><div class="mval">__RP__%</div><div class="bar"><div class="fill" style="width:__RP__%"></div></div></div>
+  <div class="mbox"><div class="mlbl">Disk (__DT__)</div><div class="mval">__DP__%</div><div class="bar"><div class="fill" style="width:__DP__%"></div></div></div>
+  <div class="mbox"><div class="mlbl">Uptime</div><div class="mval" style="margin-bottom:3px">__UP__</div><div style="font-size:10px;color:#64748b">WS:__PORT__ | DNS:10004</div></div>
 </div>
 <div id="t-acc"><div class="card"><h3>➕ Create Akun</h3><form method="POST" action="/create">
 <label>Username</label><input name="name" placeholder="dan-vless" required>
@@ -112,7 +153,6 @@ input,select{width:100%;padding:10px;border-radius:8px;border:1px solid #334155;
 <script>function tm(){var m=document.getElementById('m');m.style.display=m.style.display==='block'?'none':'block';}
 function st(t){document.getElementById('t-acc').className=t==='acc'?'':'hide';document.getElementById('t-set').className=t==='set'?'':'hide';document.getElementById('m').style.display='none';}
 function cp(t){navigator.clipboard.writeText(t);alert('Tersalin!');}</script></body></html>"""
-
 class H(BaseHTTPRequestHandler):
     def ok(self):
         c = SimpleCookie(self.headers.get("Cookie", ""))
@@ -137,10 +177,18 @@ class H(BaseHTTPRequestHandler):
             if pr == "trojan": lk = f"trojan://{uid}@{bg}:80?security=none&type=ws&host={dom}&path=%2Ftrojan#{urllib.parse.quote(nm)}"
             py = f"GET / HTTP/1.1[crlf]Host: {bg}[crlf]Upgrade: websocket[crlf][crlf]GET /{pr} HTTP/1.1[crlf]Host: {dom}[crlf]Upgrade: websocket[crlf][crlf][split]HTTP/ 200 OK[crlf][crlf]"
             rows += f"<div class='it'><b>{nm}</b> <small>({pr.upper()})</small><div class='row'><button class='bm' onclick='cp({json.dumps(lk)})'>Salin Link</button><button class='bm' onclick='cp({json.dumps(py)})'>Payload</button><a href='/del?id={uid}'><button class='bm bd' type='button'>Hapus</button></a></div></div>"
+        pt = str(os.environ.get("PORT", 8080))
         sx = "on" if port_up(10001) else "off"
-        sp = "on" if port_up(int(os.environ.get("PORT", 8080))) else "off"
+        sp = "on" if port_up(int(pt)) else "off"
         sd = "on" if (port_up(10004) and st.get("pub_key")) else "off"
-        self.out(APP_UI.replace("__DOM__", dom).replace("__BUG__", st["bug_host"]).replace("__PASS__", st["admin_pass"]).replace("__NS__", st.get("ns_domain","")).replace("__PUB__", st.get("pub_key") or "Belum tersedia").replace("__CNT__", str(len(st.get("users",[])))).replace("__LIST__", rows or "<small style='color:#64748b'>Kosong</small>").replace("__SX__", sx).replace("__SP__", sp).replace("__SD__", sd))
+        cp, rt, rp, dt, dp, up = sys_stats()
+        pg = (APP_UI.replace("__DOM__", dom).replace("__BUG__", st["bug_host"]).replace("__PASS__", st["admin_pass"])
+              .replace("__NS__", st.get("ns_domain","")).replace("__PUB__", st.get("pub_key") or "Belum tersedia")
+              .replace("__CNT__", str(len(st.get("users",[])))).replace("__LIST__", rows or "<small style='color:#64748b'>Kosong</small>")
+              .replace("__SX__", sx).replace("__SP__", sp).replace("__SD__", sd).replace("__PORT__", pt)
+              .replace("__CP__", str(cp)).replace("__RT__", rt).replace("__RP__", str(rp))
+              .replace("__DT__", dt).replace("__DP__", str(dp)).replace("__UP__", up))
+        self.out(pg)
     def do_POST(self):
         f = urllib.parse.parse_qs(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode())
         g = lambda k, d="": f.get(k, [d])[0].strip(); st = load_state()
