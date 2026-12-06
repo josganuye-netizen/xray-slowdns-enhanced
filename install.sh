@@ -32,7 +32,7 @@ printf '#!/usr/bin/env bash\ncd /opt/xray-enhanced\npkill -f "/opt/xray-enhanced
 chmod +x start.sh && ./start.sh
 
 IP=$(curl -4 -fsS --max-time 4 https://api.ipify.org 2>/dev/null || echo "IP-VPS")
-PASS=$(python3 -c 'import json;print(json.load(open("panel_state.json"))["admin_pass"])')
+PASS="${PANEL_PASS:-admin123}"
 PUB=$(python3 -c 'import json;print(json.load(open("panel_state.json"))["pub_key"])')
 echo "==========================================="
 echo "URL Panel  : http://${IP}:8888"
