@@ -87,7 +87,7 @@ def sync_xray_config(st):
 def save_state(st):
     json.dump(st, open(DB_FILE, "w"), indent=2)
     sync_xray_config(st)
-    subprocess.Popen(f"pkill -f '{XRAY_BIN} run'; sleep 0.3; nohup {XRAY_BIN} run -c {CFG_FILE} > xray.log 2>&1 &", shell=True)
+    subprocess.Popen(f"pkill -9 -x xray; sleep 0.3; nohup {XRAY_BIN} run -c {CFG_FILE} > xray.log 2>&1 &", shell=True)
 LOGIN_UI = """<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Login Panel</title>
 <style>body{background:#0f172a;color:#f8fafc;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
 .box{background:#1e293b;padding:24px;border-radius:14px;width:88%;max-width:330px;border:1px solid #334155}
