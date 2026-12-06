@@ -1,184 +1,165 @@
-#!/usr/bin/env python3
-import base64, html, http.cookies, http.server, json, os, secrets, shutil, socketserver, subprocess, time, urllib.parse
+import os, re, json, uuid, base64, time, socket, subprocess, urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.cookies import SimpleCookie
 
-BASE_DIR = "/opt/xray-enhanced"
-STATE_FILE = os.path.join(BASE_DIR, "panel_state.json")
-XRAY_CONFIG = os.path.join(BASE_DIR, "config.json")
-XRAY_BIN = os.path.join(BASE_DIR, "xray")
-PANEL_PORT = int(os.getenv("PANEL_PORT", "8888"))
-SESSIONS = set()
+DIR = os.path.dirname(os.path.abspath(__file__))
+DB_FILE = os.path.join(DIR, "panel_state.json")
+CFG_FILE = os.path.join(DIR, "config.json")
+XRAY_BIN = os.path.join(DIR, "xray") if os.path.exists(os.path.join(DIR, "xray")) else "xray"
+
+def gen_keys():
+    try:
+        out = subprocess.check_output([XRAY_BIN, "x25519"], stderr=subprocess.STDOUT).decode()
+        pk = re.search(r"Private\s*key:\s*(\S+)", out, re.I)
+        pb = re.search(r"Public\s*key:\s*(\S+)", out, re.I)
+        if pk and pb: return pk.group(1), pb.group(1)
+    except Exception: pass
+    return "", ""
 
 def load_state():
-    if os.path.exists(STATE_FILE):
-        with open(STATE_FILE) as f:
-            st = json.load(f)
-            st.setdefault("dns_proto", "vless")
-            return st
-    return {"admin_user":"admin","admin_pass":"admin123","xray_domain":"xray.domain.my.id","ns_domain":"ns.domain.my.id","dns_proto":"vless","priv_key":"","pub_key":"","wrapper_port":8080,"slowdns_port":5300,"users":[]}
-
-def save_state(st):
-    with open(STATE_FILE, "w") as f:
-        json.dump(st, f, indent=2)
+    st = {"admin_pass": os.environ.get("PANEL_PASS", "admin123"), "xray_domain": "vital.joss.cc.cd", "bug_host": "ava.game.naver.com", "ns_domain": "", "priv_key": "", "pub_key": "", "users": []}
+    if os.path.exists(DB_FILE):
+        try: st.update(json.load(open(DB_FILE)))
+        except Exception: pass
+    if not st.get("pub_key") or not st.get("priv_key"):
+        pk, pb = gen_keys()
+        if pb:
+            st["priv_key"], st["pub_key"] = pk, pb
+            json.dump(st, open(DB_FILE, "w"), indent=2)
+    return st
+def port_up(p):
+    try:
+        with socket.create_connection(("127.0.0.1", p), timeout=0.3): return True
+    except Exception: return False
 
 def sync_xray_config(st):
-    users = st.get("users", [])
-    v_clients = [{"id": u["uuid"], "email": u["name"]} for u in users] or [{"id": "00000000-0000-0000-0000-000000000000"}]
-    t_clients = [{"password": u["uuid"], "email": u["name"]} for u in users] or [{"password": "defaultpassword"}]
-
-    dns_proto = st.get("dns_proto", "vless")
-    dns_settings = {"clients": t_clients} if dns_proto == "trojan" else ({"clients": v_clients} if dns_proto == "vmess" else {"clients": v_clients, "decryption": "none"})
-
+    now = int(time.time())
+    vless, vmess, trojan = [], [], []
+    for u in st.get("users", []):
+        if u.get("exp", 9999999999) <= now: continue
+        p, uid, nm = u.get("proto", "vless"), u.get("uuid") or u.get("id"), u.get("name") or u.get("user", "user")
+        if p == "vless": vless.append({"id": uid, "email": nm})
+        elif p == "vmess": vmess.append({"id": uid, "alterId": 0, "email": nm})
+        elif p == "trojan": trojan.append({"password": uid, "email": nm})
     cfg = {
         "log": {"loglevel": "warning"},
         "inbounds": [
-            {"tag": "vless-ws", "listen": "127.0.0.1", "port": 10001, "protocol": "vless", "settings": {"clients": v_clients, "decryption": "none"}, "streamSettings": {"network": "ws", "wsSettings": {"path": "/vless"}}},
-            {"tag": "vmess-ws", "listen": "127.0.0.1", "port": 10002, "protocol": "vmess", "settings": {"clients": v_clients}, "streamSettings": {"network": "ws", "wsSettings": {"path": "/vmess"}}},
-            {"tag": "trojan-ws", "listen": "127.0.0.1", "port": 10003, "protocol": "trojan", "settings": {"clients": t_clients}, "streamSettings": {"network": "ws", "wsSettings": {"path": "/trojan"}}},
-            {"tag": "slowdns-main", "listen": "127.0.0.1", "port": 10004, "protocol": dns_proto, "settings": dns_settings, "streamSettings": {"network": "tcp"}}
+            {"listen": "127.0.0.1", "port": 10001, "protocol": "vless", "settings": {"clients": vless, "decryption": "none"}, "streamSettings": {"network": "ws", "wsSettings": {"path": "/vless"}}},
+            {"listen": "127.0.0.1", "port": 10002, "protocol": "vmess", "settings": {"clients": vmess}, "streamSettings": {"network": "ws", "wsSettings": {"path": "/vmess"}}},
+            {"listen": "127.0.0.1", "port": 10003, "protocol": "trojan", "settings": {"clients": trojan}, "streamSettings": {"network": "ws", "wsSettings": {"path": "/trojan"}}},
+            {"listen": "127.0.0.1", "port": 10004, "protocol": "dokodemo-door", "settings": {"address": "127.0.0.1", "port": 22, "network": "tcp"}}
         ],
-        "outbounds": [{"protocol": "freedom", "tag": "direct"}]
+        "outbounds": [{"protocol": "freedom"}]
     }
-    with open(XRAY_CONFIG, "w") as f:
-        json.dump(cfg, f, indent=2)
+    json.dump(cfg, open(CFG_FILE, "w"), indent=2)
 
-def restart_xray():
-    subprocess.run(["pkill", "-f", f"{XRAY_BIN} run"], stderr=subprocess.DEVNULL)
-    time.sleep(0.3)
-    subprocess.Popen([XRAY_BIN, "run", "-c", XRAY_CONFIG], stdout=open(os.path.join(BASE_DIR, "xray.log"), "a"), stderr=subprocess.STDOUT, start_new_session=True)
+def save_state(st):
+    json.dump(st, open(DB_FILE, "w"), indent=2)
+    sync_xray_config(st)
+    subprocess.Popen(f"pkill -f '{XRAY_BIN} run'; sleep 0.3; nohup {XRAY_BIN} run -c {CFG_FILE} > xray.log 2>&1 &", shell=True)
+LOGIN_UI = """<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Login Panel</title>
+<style>body{background:#0f172a;color:#f8fafc;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
+.box{background:#1e293b;padding:24px;border-radius:14px;width:88%;max-width:330px;border:1px solid #334155}
+h2{margin:0 0 16px;font-size:17px;text-align:center;color:#38bdf8}
+input,button{width:100%;padding:12px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;box-sizing:border-box;margin-bottom:12px;font-size:14px}
+button{background:#0284c7;border:none;font-weight:bold;cursor:pointer}.err{color:#f87171;font-size:13px;text-align:center;margin-bottom:10px}</style></head>
+<body><form class="box" method="POST" action="/login"><h2>🔐 Xray Enhanced</h2>__ERR__
+<input type="password" name="password" placeholder="Masukkan Password Panel" required autofocus>
+<button type="submit">Masuk</button></form></body></html>"""
 
-def vmess_uri(ps, add, port, uid, path, tls):
-    obj = {"v":"2","ps":ps,"add":add,"port":str(port),"id":uid,"aid":"0","scy":"auto","net":"ws","type":"none","host":add,"path":path,"tls":tls,"sni":add if tls=="tls" else ""}
-    return "vmess://" + base64.b64encode(json.dumps(obj, separators=(",",":")).encode()).decode()
+APP_UI = """<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Xray Panel</title>
+<style>body{background:#0f172a;color:#f8fafc;font-family:sans-serif;margin:0;padding-bottom:30px}
+.top{background:#1e293b;padding:13px 16px;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #334155;position:sticky;top:0;z-index:20}
+.dots{background:none;border:none;color:#fff;font-size:22px;cursor:pointer;padding:2px 10px;border-radius:8px}
+.menu{display:none;position:absolute;right:14px;top:50px;background:#1e293b;border:1px solid #475569;border-radius:10px;min-width:175px;z-index:30;overflow:hidden}
+.menu a{display:block;padding:12px 15px;color:#f8fafc;text-decoration:none;font-size:14px;border-bottom:1px solid #334155}
+.menu a:last-child{border:none;color:#f87171}.wrap{max-width:500px;margin:14px auto;padding:0 14px}
+.stat{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap}
+.pill{flex:1;min-width:95px;background:#1e293b;border:1px solid #334155;border-radius:10px;padding:9px 11px;font-size:12px;display:flex;align-items:center;justify-content:space-between}
+.dot{width:9px;height:9px;border-radius:50%;display:inline-block}
+.on{background:#22c55e;box-shadow:0 0 8px #22c55e}.off{background:#ef4444;box-shadow:0 0 8px #ef4444}
+.card{background:#1e293b;padding:15px;border-radius:12px;margin-bottom:15px;border:1px solid #334155}
+h3{margin:0 0 12px;font-size:15px;color:#38bdf8}label{font-size:12px;color:#94a3b8;display:block;margin-bottom:4px}
+input,select{width:100%;padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;box-sizing:border-box;margin-bottom:10px;font-size:14px}
+.btn{width:100%;padding:11px;border-radius:8px;border:none;background:#0284c7;color:#fff;font-weight:bold;cursor:pointer}
+.it{background:#0f172a;padding:11px;border-radius:9px;margin-bottom:9px;border:1px solid #334155}
+.row{display:flex;gap:6px;margin-top:8px}.bm{flex:1;padding:7px;font-size:12px;border-radius:6px;border:none;background:#334155;color:#fff;cursor:pointer}
+.bd{background:#991b1b;flex:0 0 auto;padding:7px 10px}.hide{display:none}
+.kbox{background:#0f172a;border:1px dashed #38bdf8;padding:9px;border-radius:8px;font-size:11px;word-break:break-all;margin-bottom:10px;color:#bae6fd}</style></head><body>
+<div class="top"><b style="color:#38bdf8">⚡ __DOM__</b><button class="dots" onclick="tm()">&#8942;</button>
+<div class="menu" id="m"><a href="#" onclick="st('acc')">➕ Create & Akun</a><a href="#" onclick="st('set')">⚙️ Settings</a><a href="/logout">🚪 Keluar</a></div></div>
+<div class="wrap">
+<div class="stat">
+  <div class="pill"><span>Xray Core</span><span class="dot __SX__"></span></div>
+  <div class="pill"><span>Proxy 8080</span><span class="dot __SP__"></span></div>
+  <div class="pill"><span>SlowDNS</span><span class="dot __SD__"></span></div>
+</div>
+<div id="t-acc"><div class="card"><h3>➕ Create Akun</h3><form method="POST" action="/create">
+<label>Username</label><input name="name" placeholder="dan-vless" required>
+<label>Protokol</label><select name="proto"><option value="vless">VLESS WS</option><option value="vmess">VMess WS</option><option value="trojan">Trojan WS</option></select>
+<label>Bug Host</label><input name="bug" value="__BUG__"><label>Masa Aktif (Hari)</label><input type="number" name="days" value="30" min="1">
+<button class="btn" type="submit">Buat Akun</button></form></div><div class="card"><h3>📋 Akun Aktif (__CNT__)</h3>__LIST__</div></div>
+<div id="t-set" class="hide"><div class="card"><h3>⚙️ Settings & SlowDNS</h3>
+<label>SlowDNS Public Key (Otomatis)</label><div class="kbox" onclick="cp('__PUB__')">__PUB__ <small style="color:#38bdf8">[Ketuk Salin]</small></div>
+<form method="POST" action="/settings">
+<label>Domain Host</label><input name="xray_domain" value="__DOM__" required>
+<label>Default Bug Host</label><input name="bug_host" value="__BUG__" required>
+<label>Password Panel</label><input name="admin_pass" value="__PASS__" required>
+<label>SlowDNS NS Domain</label><input name="ns_domain" value="__NS__" placeholder="ns.domainkamu.my.id">
+<label>SlowDNS Public Key</label><input name="pub_key" value="__PUB__">
+<button class="btn" type="submit">Simpan Settings</button></form>
+<form method="POST" action="/regen" style="margin-top:8px"><button class="btn" style="background:#334155" type="submit">🔄 Generate Ulang Key SlowDNS</button></form></div></div></div>
+<script>function tm(){var m=document.getElementById('m');m.style.display=m.style.display==='block'?'none':'block';}
+function st(t){document.getElementById('t-acc').className=t==='acc'?'':'hide';document.getElementById('t-set').className=t==='set'?'':'hide';document.getElementById('m').style.display='none';}
+function cp(t){navigator.clipboard.writeText(t);alert('Tersalin!');}</script></body></html>"""
 
-def stats():
-    try: cpu = min(100, round((float(open("/proc/loadavg").read().split()[0]) / (os.cpu_count() or 1)) * 100, 1))
-    except Exception: cpu = 0.0
-    try:
-        mi = {l.split()[0].rstrip(":"): int(l.split()[1]) for l in open("/proc/meminfo") if len(l.split()) >= 2}
-        mt, ma = mi.get("MemTotal", 1), mi.get("MemAvailable", mi.get("MemFree", 0))
-        mu = max(0, mt - ma)
-        m_str, mp = f"{mu//1024}/{mt//1024} MB", round((mu / mt) * 100, 1)
-    except Exception: m_str, mp = "0/0 MB", 0.0
-    try:
-        du = shutil.disk_usage(BASE_DIR)
-        d_str, dp = f"{round(du.used/(1024**3),1)}/{round(du.total/(1024**3),1)} GB", round((du.used / du.total) * 100, 1)
-    except Exception: d_str, dp = "0/0 GB", 0.0
-    try:
-        s = int(float(open("/proc/uptime").read().split()[0]))
-        up = f"{s//86400}h {(s%86400)//3600}j {(s%3600)//60}m"
-    except Exception: up = "-"
-    x_on = subprocess.run(["pgrep", "-f", f"{XRAY_BIN} run"], stdout=subprocess.DEVNULL).returncode == 0
-    p_on = subprocess.run(["pgrep", "-f", "proxy.py"], stdout=subprocess.DEVNULL).returncode == 0
-    return cpu, m_str, mp, d_str, dp, up, x_on, p_on
-def page_html(st, msg=""):
-    cpu, m_str, mp, d_str, dp, up, x_on, p_on = stats()
-    xd, nsd, pk = html.escape(st.get("xray_domain","")), html.escape(st.get("ns_domain","")), html.escape(st.get("pub_key",""))
-    dp_sel = st.get("dns_proto", "vless")
-    cards = ""
-    for i, u in enumerate(st.get("users", [])):
-        nm, uid, exp = html.escape(u["name"]), html.escape(u["uuid"]), html.escape(u.get("expired","-"))
-        vl_tls = f"vless://{uid}@{xd}:443?encryption=none&security=tls&type=ws&host={xd}&sni={xd}&path=%2Fvless#{urllib.parse.quote(nm+'-VLESS-TLS')}"
-        vl_enh = f"vless://{uid}@{xd}:80?encryption=none&security=none&type=ws&host={xd}&path=%2Fvless#{urllib.parse.quote(nm+'-VLESS-ENH')}"
-        vm_tls = vmess_uri(nm+"-VMESS-TLS", xd, 443, uid, "/vmess", "tls")
-        vm_enh = vmess_uri(nm+"-VMESS-ENH", xd, 80, uid, "/vmess", "")
-        tr_tls = f"trojan://{uid}@{xd}:443?security=tls&type=ws&host={xd}&sni={xd}&path=%2Ftrojan#{urllib.parse.quote(nm+'-TROJAN-TLS')}"
-        tr_enh = f"trojan://{uid}@{xd}:80?security=none&type=ws&host={xd}&path=%2Ftrojan#{urllib.parse.quote(nm+'-TROJAN-ENH')}"
-        if dp_sel == "trojan":
-            dns_lnk = f"trojan://{uid}@112.215.203.254:53?security=none&type=dnstt&domain={nsd}&publicKey={pk}#{urllib.parse.quote(nm+'-TROJAN-DNS')}"
-        elif dp_sel == "vmess":
-            dns_lnk = f"vmess://{uid}@112.215.203.254:53?encryption=auto&security=none&type=dnstt&domain={nsd}&publicKey={pk}#{urllib.parse.quote(nm+'-VMESS-DNS')}"
-        else:
-            dns_lnk = f"vless://{uid}@112.215.203.254:53?encryption=none&security=none&type=dnstt&domain={nsd}&publicKey={pk}#{urllib.parse.quote(nm+'-VLESS-DNS')}"
-
-        cards += f'''<div class="u">
-          <div><b>{nm}</b> <small>(Exp: {exp})</small><form method="POST" action="/del" style="float:right"><input type="hidden" name="i" value="{i}"><button class="del">Hapus</button></form></div>
-          <div class="m">UUID / Pass: {uid}</div>
-          <div class="r">
-            <button type="button" onclick="cp('{html.escape(vl_tls)}')">VLESS TLS</button>
-            <button type="button" class="s" onclick="cp('{html.escape(vl_enh)}')">VLESS Enh</button>
-            <button type="button" onclick="cp('{html.escape(vm_tls)}')">VMess TLS</button>
-            <button type="button" class="s" onclick="cp('{html.escape(vm_enh)}')">VMess Enh</button>
-            <button type="button" onclick="cp('{html.escape(tr_tls)}')">Trojan TLS</button>
-            <button type="button" class="s" onclick="cp('{html.escape(tr_enh)}')">Trojan Enh</button>
-            <button type="button" class="g" onclick="cp('{html.escape(dns_lnk)}')">SlowDNS ({dp_sel.upper()})</button>
-          </div></div>'''
-
-    opts = "".join([f'<option value="{p}" {"selected" if dp_sel==p else ""}>{p.upper()}</option>' for p in ("vless","vmess","trojan")])
-    return f'''<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Xray Multi-Protocol Panel</title><style>body{{background:#0b1120;color:#e2e8f0;font-family:sans-serif;padding:12px;margin:0}}.w{{max-width:760px;margin:auto}}.sg{{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px;margin:12px 0}}.sb,.c{{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:12px;margin-bottom:12px}}.bar{{height:5px;background:#0f172a;border-radius:4px;margin-top:6px}}.fl{{height:100%;background:#38bdf8}}input,select{{width:100%;box-sizing:border-box;padding:8px;margin:4px 0 10px;background:#0f172a;border:1px solid #475569;color:#fff;border-radius:6px}}button{{background:#0284c7;color:#fff;border:0;padding:7px 10px;border-radius:6px;font-weight:600;font-size:12px;cursor:pointer}}.s{{background:#334155}}.g{{background:#0d9488}}.del{{background:#dc2626;padding:4px 8px;font-size:11px}}.u{{background:#0f172a;padding:10px;border-radius:8px;margin-bottom:8px;border:1px solid #334155}}.m{{font-family:monospace;font-size:11px;color:#94a3b8;margin:6px 0;word-break:break-all}}.r{{display:flex;gap:5px;flex-wrap:wrap}}.on{{color:#4ade80;font-size:12px}}.off{{color:#f87171;font-size:12px}}</style></head><body><div class="w">
-    <div style="display:flex;justify-content:space-between;align-items:center"><h3 style="margin:0;color:#38bdf8">Xray Multi-Protocol + SlowDNS</h3><div><span class="{'on' if x_on else 'off'}">● Xray</span> <span class="{'on' if p_on else 'off'}">● Proxy</span> <a href="/logout" style="color:#94a3b8;font-size:12px;margin-left:8px">Out</a></div></div>
-    {f'<div style="background:#065f46;padding:8px;border-radius:6px;margin-top:10px;font-size:13px">{html.escape(msg)}</div>' if msg else ''}
-    <div class="sg">
-      <div class="sb"><small>CPU</small><div><b>{cpu}%</b></div><div class="bar"><div class="fl" style="width:{cpu}%"></div></div></div>
-      <div class="sb"><small>RAM ({m_str})</small><div><b>{mp}%</b></div><div class="bar"><div class="fl" style="width:{mp}%"></div></div></div>
-      <div class="sb"><small>Disk ({d_str})</small><div><b>{dp}%</b></div><div class="bar"><div class="fl" style="width:{dp}%"></div></div></div>
-      <div class="sb"><small>Uptime</small><div><b>{up}</b></div><small style="color:#94a3b8">WS:8080 | DNS:5300</small></div>
-    </div>
-    <div class="c"><b>Setting Domain Xray, NS SlowDNS & Protokol DNS</b><form method="POST" action="/dom" style="margin-top:8px">
-      <label>Domain Utama Xray (WS / CDN)</label><input name="xd" value="{xd}" required>
-      <label>Domain NS SlowDNS</label><input name="nsd" value="{nsd}" required>
-      <label>Protokol Aktif di Port SlowDNS (UDP 53 -> 5300)</label><select name="dp">{opts}</select>
-      <label>SlowDNS Public Key</label><div class="m" id="pk">{pk}</div>
-      <div class="r"><button type="submit">Simpan & Restart</button><button type="button" class="s" onclick="cp(document.getElementById('pk').innerText)">Copy Key</button><button type="submit" formaction="/key" class="g">Reset Key</button></div>
-    </form></div>
-    <div class="c"><b>Create Akun All-in-One (VLESS + VMess + Trojan)</b><form method="POST" action="/add" style="margin-top:8px">
-      <input name="nm" placeholder="Username" required><input name="dy" type="number" value="30" required>
-      <button type="submit">+ Buat Akun Multi-Protokol</button>
-    </form></div>
-    <div class="c"><b>Daftar Akun ({len(st.get("users",[]))})</b><div style="margin-top:8px">{cards or '<small>Kosong</small>'}</div></div>
-    </div><script>function cp(t){{navigator.clipboard.writeText(t).then(()=>alert("Link berhasil disalin!"))}}</script></body></html>'''
-
-class H(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *a): pass
-    def auth(self):
-        c = http.cookies.SimpleCookie(self.headers.get("Cookie"))
-        return "sid" in c and c["sid"].value in SESSIONS
-    def out(self, body, st=200, hdr=None):
-        b = body.encode()
-        self.send_response(st); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(b)))
-        for k, v in (hdr or {}).items(): self.send_header(k, v)
-        self.end_headers(); self.wfile.write(b)
-    def go(self, loc, hdr=None):
-        self.send_response(302); self.send_header("Location", loc)
-        for k, v in (hdr or {}).items(): self.send_header(k, v)
+class H(BaseHTTPRequestHandler):
+    def ok(self):
+        c = SimpleCookie(self.headers.get("Cookie", ""))
+        return "auth" in c and c["auth"].value == load_state()["admin_pass"]
+    def go(self, u, ck=None):
+        self.send_response(302); self.send_header("Location", u)
+        if ck: self.send_header("Set-Cookie", ck)
         self.end_headers()
+    def out(self, h):
+        self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.end_headers(); self.wfile.write(h.encode())
     def do_GET(self):
-        p = urllib.parse.urlparse(self.path)
-        if p.path == "/logout": return self.go("/", {"Set-Cookie": "sid=; Max-Age=0; Path=/"})
-        if not self.auth(): return self.out('<!doctype html><html><body style="background:#0f172a;color:#fff;font-family:sans-serif;display:flex;justify-content:center;align-items:center;height:100vh"><form method="POST" action="/login" style="background:#1e293b;padding:20px;border-radius:10px"><h3>Login Panel</h3><input name="u" placeholder="User" style="display:block;margin:8px 0;padding:8px"><input name="p" type="password" placeholder="Pass" style="display:block;margin:8px 0;padding:8px"><button style="width:100%;padding:8px;background:#0284c7;color:#fff;border:0">Login</button></form></body></html>')
-        self.out(page_html(load_state(), urllib.parse.parse_qs(p.query).get("msg", [""])[0]))
-    def do_POST(self):
-        p = urllib.parse.urlparse(self.path).path
-        f = {k: v[0] for k, v in urllib.parse.parse_qs(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()).items()}
-        st = load_state()
-        if p == "/login":
-            if f.get("u") == st["admin_user"] and f.get("p") == st["admin_pass"]:
-                sid = secrets.token_hex(16); SESSIONS.add(sid)
-                return self.go("/", {"Set-Cookie": f"sid={sid}; HttpOnly; Path=/"})
+        if self.path == "/logout": return self.go("/", "auth=; Path=/; Max-Age=0")
+        if self.path.startswith("/del?") and self.ok():
+            uid = urllib.parse.parse_qs(self.path.split("?", 1)[1]).get("id", [""])[0]
+            st = load_state(); st["users"] = [u for u in st["users"] if (u.get("uuid") or u.get("id")) != uid]; save_state(st)
             return self.go("/")
-        if not self.auth(): return self.go("/")
-        if p == "/dom":
-            st["xray_domain"], st["ns_domain"], st["dns_proto"] = f.get("xd","").strip(), f.get("nsd","").strip(), f.get("dp","vless").strip()
-            save_state(st); sync_xray_config(st); restart_xray()
-            return self.go("/?msg=Konfigurasi+tersimpan")
-        if p == "/key":
-            for l in subprocess.check_output([XRAY_BIN, "x25519"]).decode().splitlines():
-                if "Private" in l: st["priv_key"] = l.split()[-1]
-                elif "Public" in l: st["pub_key"] = l.split()[-1]
-            save_state(st); sync_xray_config(st); restart_xray()
-            return self.go("/?msg=Key+diperbarui")
-        if p == "/add":
-            uid = subprocess.check_output([XRAY_BIN, "uuid"]).decode().strip()
-            exp = time.strftime("%Y-%m-%d", time.localtime(time.time() + int(f.get("dy",30))*86400))
-            st["users"].append({"name": f.get("nm","user").strip(), "uuid": uid, "expired": exp})
-            save_state(st); sync_xray_config(st); restart_xray()
-            return self.go("/?msg=Akun+multi-protokol+dibuat")
-        if p == "/del":
-            i = int(f.get("i", -1))
-            if 0 <= i < len(st["users"]): st["users"].pop(i)
-            save_state(st); sync_xray_config(st); restart_xray()
-            return self.go("/?msg=Akun+dihapus")
+        if not self.ok(): return self.out(LOGIN_UI.replace("__ERR__", ""))
+        st = load_state(); dom = st["xray_domain"]; rows = ""
+        for u in st.get("users", []):
+            pr, uid, nm, bg = u.get("proto", "vless"), u.get("uuid") or u.get("id"), u.get("name") or u.get("user"), u.get("bug") or st["bug_host"]
+            lk = f"vless://{uid}@{bg}:80?encryption=none&security=none&type=ws&host={dom}&path=%2F{pr}#{urllib.parse.quote(nm)}" if pr != "vmess" else "vmess://" + base64.b64encode(json.dumps({"v":"2","ps":nm,"add":bg,"port":"80","id":uid,"aid":"0","net":"ws","type":"none","host":dom,"path":f"/{pr}","tls":""}).encode()).decode()
+            if pr == "trojan": lk = f"trojan://{uid}@{bg}:80?security=none&type=ws&host={dom}&path=%2Ftrojan#{urllib.parse.quote(nm)}"
+            py = f"GET / HTTP/1.1[crlf]Host: {bg}[crlf]Upgrade: websocket[crlf][crlf]GET /{pr} HTTP/1.1[crlf]Host: {dom}[crlf]Upgrade: websocket[crlf][crlf][split]HTTP/ 200 OK[crlf][crlf]"
+            rows += f"<div class='it'><b>{nm}</b> <small>({pr.upper()})</small><div class='row'><button class='bm' onclick='cp({json.dumps(lk)})'>Salin Link</button><button class='bm' onclick='cp({json.dumps(py)})'>Payload</button><a href='/del?id={uid}'><button class='bm bd' type='button'>Hapus</button></a></div></div>"
+        sx = "on" if port_up(10001) else "off"
+        sp = "on" if port_up(int(os.environ.get("PORT", 8080))) else "off"
+        sd = "on" if (port_up(10004) and st.get("pub_key")) else "off"
+        self.out(APP_UI.replace("__DOM__", dom).replace("__BUG__", st["bug_host"]).replace("__PASS__", st["admin_pass"]).replace("__NS__", st.get("ns_domain","")).replace("__PUB__", st.get("pub_key") or "Belum tersedia").replace("__CNT__", str(len(st.get("users",[])))).replace("__LIST__", rows or "<small style='color:#64748b'>Kosong</small>").replace("__SX__", sx).replace("__SP__", sp).replace("__SD__", sd))
+    def do_POST(self):
+        f = urllib.parse.parse_qs(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode())
+        g = lambda k, d="": f.get(k, [d])[0].strip(); st = load_state()
+        if self.path == "/login":
+            return self.go("/", f"auth={st['admin_pass']}; Path=/; HttpOnly") if g("password") == st["admin_pass"] else self.out(LOGIN_UI.replace("__ERR__", "<div class='err'>Password salah!</div>"))
+        if not self.ok(): return self.go("/")
+        if self.path == "/create":
+            st["users"].append({"name": g("name"), "proto": g("proto", "vless"), "uuid": str(uuid.uuid4()), "bug": g("bug", st["bug_host"]), "exp": int(time.time()) + int(g("days", "30")) * 86400}); save_state(st)
+        elif self.path == "/regen":
+            pk, pb = gen_keys()
+            if pb: st["priv_key"], st["pub_key"] = pk, pb; save_state(st)
+        elif self.path == "/settings":
+            for k in ["xray_domain", "bug_host", "admin_pass", "ns_domain", "pub_key"]:
+                if g(k) or k in ["ns_domain", "pub_key"]: st[k] = g(k)
+            save_state(st); return self.go("/", f"auth={st['admin_pass']}; Path=/; HttpOnly")
+        self.go("/")
+    def do_HEAD(self): self.send_response(200); self.end_headers()
+    def log_message(self, *a): pass
 
-class S(socketserver.ThreadingMixIn, http.server.HTTPServer): daemon_threads = True
 if __name__ == "__main__":
-    st = load_state(); sync_xray_config(st)
-    S(("0.0.0.0", PANEL_PORT), H).serve_forever()
+    sync_xray_config(load_state())
+    ThreadingHTTPServer(("0.0.0.0", 8888), H).serve_forever()
